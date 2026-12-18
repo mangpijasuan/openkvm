@@ -1,0 +1,21 @@
+[package]
+name = "openkvm-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform OS input capture, edge state machine, injection, and clipboard sync"
+
+[features]
+default = ["desktop-hooks"]
+desktop-hooks = ["dep:enigo", "dep:rdev", "dep:arboard"]
+
+[dependencies]
+anyhow.workspace = true
+openkvm-proto = { path = "../openkvm-proto" }
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+arboard = { version = "3.4", optional = true }
+enigo = { version = "0.2", optional = true }
+rdev = { version = "0.5", optional = true }

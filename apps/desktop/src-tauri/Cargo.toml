@@ -1,0 +1,20 @@
+[package]
+name = "openkvm-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenKVM Tauri v2 desktop application"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+openkvm-input = { path = "../../../crates/openkvm-input", default-features = false }
+openkvm-net = { path = "../../../crates/openkvm-net" }
+openkvm-proto = { path = "../../../crates/openkvm-proto" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon"] }
+tokio.workspace = true
+tracing.workspace = true

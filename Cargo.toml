@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/openkvm-proto",
+    "crates/openkvm-net",
+    "crates/openkvm-input",
+    "crates/openkvm-cli",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["OpenKVM Contributors"]
+description = "Clean-room, low-latency cross-platform software KVM built in Rust over QUIC"
+repository = "https://github.com/openkvm/openkvm"
+
+[workspace.dependencies]
+anyhow = "1.0"
+bytes = "1.7"
+clap = { version = "4.5", features = ["derive"] }
+mdns-sd = "0.11"
+quinn = "0.11"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

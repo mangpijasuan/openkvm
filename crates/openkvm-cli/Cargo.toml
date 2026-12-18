@@ -1,0 +1,24 @@
+[package]
+name = "openkvm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenKVM v0.1.0 daemon and latency benchmarker"
+
+[[bin]]
+name = "openkvm"
+path = "src/main.rs"
+
+[features]
+default = ["desktop-hooks"]
+desktop-hooks = ["openkvm-input/desktop-hooks"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+openkvm-input = { path = "../openkvm-input", default-features = false }
+openkvm-net = { path = "../openkvm-net" }
+openkvm-proto = { path = "../openkvm-proto" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
