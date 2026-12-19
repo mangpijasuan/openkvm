@@ -29,6 +29,83 @@ pub fn spawn_input_capture(_edge: ScreenEdge) -> mpsc::Receiver<Message> {
                 }
             };
 
+            const HID_KEYS: &[(Key, u32)] = &[
+                (Key::KeyA, 0x04),
+                (Key::KeyB, 0x05),
+                (Key::KeyC, 0x06),
+                (Key::KeyD, 0x07),
+                (Key::KeyE, 0x08),
+                (Key::KeyF, 0x09),
+                (Key::KeyG, 0x0A),
+                (Key::KeyH, 0x0B),
+                (Key::KeyI, 0x0C),
+                (Key::KeyJ, 0x0D),
+                (Key::KeyK, 0x0E),
+                (Key::KeyL, 0x0F),
+                (Key::KeyM, 0x10),
+                (Key::KeyN, 0x11),
+                (Key::KeyO, 0x12),
+                (Key::KeyP, 0x13),
+                (Key::KeyQ, 0x14),
+                (Key::KeyR, 0x15),
+                (Key::KeyS, 0x16),
+                (Key::KeyT, 0x17),
+                (Key::KeyU, 0x18),
+                (Key::KeyV, 0x19),
+                (Key::KeyW, 0x1A),
+                (Key::KeyX, 0x1B),
+                (Key::KeyY, 0x1C),
+                (Key::KeyZ, 0x1D),
+                (Key::Num1, 0x1E),
+                (Key::Num2, 0x1F),
+                (Key::Num3, 0x20),
+                (Key::Num4, 0x21),
+                (Key::Num5, 0x22),
+                (Key::Num6, 0x23),
+                (Key::Num7, 0x24),
+                (Key::Num8, 0x25),
+                (Key::Num9, 0x26),
+                (Key::Num0, 0x27),
+                (Key::Return, 0x28),
+                (Key::Escape, 0x29),
+                (Key::Backspace, 0x2A),
+                (Key::Tab, 0x2B),
+                (Key::Space, 0x2C),
+                (Key::Minus, 0x2D),
+                (Key::Equal, 0x2E),
+                (Key::LeftBracket, 0x2F),
+                (Key::RightBracket, 0x30),
+                (Key::BackSlash, 0x31),
+                (Key::SemiColon, 0x33),
+                (Key::Quote, 0x34),
+                (Key::BackQuote, 0x35),
+                (Key::Comma, 0x36),
+                (Key::Dot, 0x37),
+                (Key::Slash, 0x38),
+                (Key::CapsLock, 0x39),
+                (Key::Home, 0x4A),
+                (Key::PageUp, 0x4B),
+                (Key::Delete, 0x4C),
+                (Key::End, 0x4D),
+                (Key::PageDown, 0x4E),
+                (Key::RightArrow, 0x4F),
+                (Key::LeftArrow, 0x50),
+                (Key::DownArrow, 0x51),
+                (Key::UpArrow, 0x52),
+                (Key::F1, 0x3A),
+                (Key::F2, 0x3B),
+                (Key::F3, 0x3C),
+                (Key::F4, 0x3D),
+                (Key::F5, 0x3E),
+                (Key::F6, 0x3F),
+                (Key::F7, 0x40),
+                (Key::F8, 0x41),
+                (Key::F9, 0x42),
+                (Key::F10, 0x43),
+                (Key::F11, 0x44),
+                (Key::F12, 0x45),
+            ];
+
             let map_key = |k: Key| -> u32 {
                 match k {
                     Key::ControlLeft => 0xE0,
@@ -39,8 +116,11 @@ pub fn spawn_input_capture(_edge: ScreenEdge) -> mpsc::Receiver<Message> {
                     Key::ShiftRight => 0xE5,
                     Key::AltGr => 0xE6,
                     Key::MetaRight => 0xE7,
-                    Key::Unknown(code) => code,
-                    other => other as u32,
+                    // Everything else travels as a USB HID usage code (0 = unmapped, not sent).
+                    other => HID_KEYS
+                        .iter()
+                        .find(|(key, _)| *key == other)
+                        .map_or(0, |(_, code)| *code),
                 }
             };
 
@@ -74,14 +154,14 @@ pub fn spawn_input_capture(_edge: ScreenEdge) -> mpsc::Receiver<Message> {
                         dx: delta_x.clamp(i16::MIN as i64, i16::MAX as i64) as i16,
                         dy: delta_y.clamp(i16::MIN as i64, i16::MAX as i64) as i16,
                     }),
-                    EventType::KeyPress(k) => Some(Message::KeyEvent {
-                        code: map_key(k),
-                        pressed: true,
-                    }),
-                    EventType::KeyRelease(k) => Some(Message::KeyEvent {
-                        code: map_key(k),
-                        pressed: false,
-                    }),
+                    EventType::KeyPress(k) => match map_key(k) {
+                        0 => None,
+                        code => Some(Message::KeyEvent { code, pressed: true }),
+                    },
+                    EventType::KeyRelease(k) => match map_key(k) {
+                        0 => None,
+                        code => Some(Message::KeyEvent { code, pressed: false }),
+                    },
                 };
 
                 if let Some(m) = msg {

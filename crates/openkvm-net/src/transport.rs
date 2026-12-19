@@ -6,7 +6,6 @@ use anyhow::{anyhow, Context, Result};
 use openkvm_proto::{decode_message, encode_message, Message};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Connection, Endpoint, IdleTimeout, ServerConfig, TransportConfig};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::tls::{init_crypto_provider, FingerprintVerifier, Identity};
 
@@ -21,15 +20,56 @@ fn build_transport_config() -> Result<Arc<TransportConfig>> {
     Ok(Arc::new(transport))
 }
 
-/// Active QUIC connection wrapping both unreliable datagrams (mouse) and reliable streams (keys/clipboard).
+/// Upper bound for a single reliable frame; guards against corrupt length prefixes.
+const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+/// Receive side of the reliable channel: the stream plus bytes read but not yet framed.
+struct ReliableRx {
+    stream: Option<quinn::RecvStream>,
+    buf: Vec<u8>,
+}
+
+impl ReliableRx {
+    /// Splits one complete length-prefixed frame off the buffer, if present.
+    fn take_frame(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.buf.len() < 4 {
+            return Ok(None);
+        }
+        let len = u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        if len > MAX_FRAME_BYTES {
+            return Err(anyhow!("reliable frame too large: {len} bytes"));
+        }
+        if self.buf.len() < 4 + len {
+            return Ok(None);
+        }
+        let frame = self.buf[4..4 + len].to_vec();
+        self.buf.drain(..4 + len);
+        Ok(Some(frame))
+    }
+}
+
+/// Active QUIC connection wrapping both unreliable datagrams (mouse) and one ordered,
+/// long-lived reliable stream per direction (keys/clicks/clipboard).
+///
+/// A single stream per direction guarantees in-order delivery, so a key-up can never
+/// overtake its key-down, and avoids opening a stream for every message.
 #[derive(Clone)]
 pub struct QuicPeer {
     conn: Connection,
+    reliable_tx: Arc<tokio::sync::Mutex<Option<quinn::SendStream>>>,
+    reliable_rx: Arc<tokio::sync::Mutex<ReliableRx>>,
 }
 
 impl QuicPeer {
     pub fn new(conn: Connection) -> Self {
-        Self { conn }
+        Self {
+            conn,
+            reliable_tx: Arc::new(tokio::sync::Mutex::new(None)),
+            reliable_rx: Arc::new(tokio::sync::Mutex::new(ReliableRx {
+                stream: None,
+                buf: Vec::new(),
+            })),
+        }
     }
 
     pub fn remote_address(&self) -> SocketAddr {
@@ -55,31 +95,59 @@ impl QuicPeer {
         Ok(decode_message(&data)?)
     }
 
-    /// Sends a reliable message over a lightweight length-prefixed unidirectional QUIC stream.
+    /// Sends a reliable, ordered message as a length-prefixed frame on the connection's
+    /// single outgoing stream (opened lazily on first use).
     pub async fn send_reliable(&self, msg: &Message) -> Result<()> {
         let payload = encode_message(msg)?;
-        let mut send = self
-            .conn
-            .open_uni()
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&payload);
+
+        let mut guard = self.reliable_tx.lock().await;
+        if guard.is_none() {
+            *guard = Some(
+                self.conn
+                    .open_uni()
+                    .await
+                    .context("failed to open QUIC reliable stream")?,
+            );
+        }
+        // Single write call so a frame is never interleaved or split by cancellation of
+        // another sender.
+        guard
+            .as_mut()
+            .expect("stream just opened")
+            .write_all(&frame)
             .await
-            .context("failed to open QUIC uni stream")?;
-        send.write_u32_le(payload.len() as u32).await?;
-        send.write_all(&payload).await?;
-        send.finish()?;
+            .context("failed to write reliable frame")?;
         Ok(())
     }
 
-    /// Accepts the next reliable unidirectional stream and decodes one message.
+    /// Receives the next reliable message from the peer's single ordered stream.
+    ///
+    /// Cancel-safe: partial frames stay buffered, so wrapping this in a timeout never
+    /// corrupts framing.
     pub async fn recv_reliable(&self) -> Result<Message> {
-        let mut recv = self
-            .conn
-            .accept_uni()
-            .await
-            .context("QUIC reliable stream closed")?;
-        let len = recv.read_u32_le().await? as usize;
-        let mut buf = vec![0u8; len];
-        recv.read_exact(&mut buf).await?;
-        Ok(decode_message(&buf)?)
+        let mut rx = self.reliable_rx.lock().await;
+        loop {
+            if let Some(frame) = rx.take_frame()? {
+                return Ok(decode_message(&frame)?);
+            }
+            if rx.stream.is_none() {
+                let stream = self
+                    .conn
+                    .accept_uni()
+                    .await
+                    .context("QUIC reliable stream closed")?;
+                rx.stream = Some(stream);
+            }
+            let mut chunk = [0u8; 4096];
+            let stream = rx.stream.as_mut().expect("stream just accepted");
+            match stream.read(&mut chunk).await.context("reliable stream read failed")? {
+                Some(n) => rx.buf.extend_from_slice(&chunk[..n]),
+                None => return Err(anyhow!("QUIC reliable stream finished")),
+            }
+        }
     }
 
     /// Gracefully closes the QUIC connection.
@@ -172,5 +240,58 @@ impl QuicClient {
             .await
             .with_context(|| format!("failed to connect to OpenKVM host at {server_addr}"))?;
         Ok(QuicPeer::new(conn))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls::generate_self_signed_identity;
+
+    async fn pair() -> (QuicPeer, QuicPeer) {
+        let id = generate_self_signed_identity("localhost").unwrap();
+        let fp = id.fingerprint.clone();
+        let server = QuicServer::bind("127.0.0.1:0".parse().unwrap(), id).unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = QuicClient::new(Some(fp)).unwrap();
+        let (s, c) = tokio::join!(server.accept(), client.connect(addr, "localhost"));
+        (s.unwrap(), c.unwrap())
+    }
+
+    #[tokio::test]
+    async fn reliable_messages_arrive_in_order_on_one_stream() {
+        let (server, client) = pair().await;
+        for code in 0..200u32 {
+            server
+                .send_reliable(&Message::KeyEvent { code, pressed: code % 2 == 0 })
+                .await
+                .unwrap();
+        }
+        for code in 0..200u32 {
+            match client.recv_reliable().await.unwrap() {
+                Message::KeyEvent { code: c, pressed } => {
+                    assert_eq!(c, code);
+                    assert_eq!(pressed, code % 2 == 0);
+                }
+                other => panic!("unexpected message {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recv_reliable_survives_timeout_cancellation() {
+        let (server, client) = pair().await;
+        // Nothing sent yet: the timeout cancels recv_reliable mid-wait.
+        assert!(tokio::time::timeout(Duration::from_millis(50), client.recv_reliable())
+            .await
+            .is_err());
+        server
+            .send_reliable(&Message::ClipboardText { text: "hello".into() })
+            .await
+            .unwrap();
+        assert_eq!(
+            client.recv_reliable().await.unwrap(),
+            Message::ClipboardText { text: "hello".into() }
+        );
     }
 }

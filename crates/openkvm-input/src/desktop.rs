@@ -13,6 +13,12 @@ pub struct DesktopInjector {
     held_modifiers: Vec<Key>,
 }
 
+// SAFETY: on macOS enigo holds a `CGEventSource`, which is a plain CoreFoundation handle
+// without thread affinity. The injector is only ever used behind a `Mutex`, so access is
+// serialized and it is never used from two threads at once.
+#[cfg(target_os = "macos")]
+unsafe impl Send for DesktopInjector {}
+
 impl DesktopInjector {
     pub fn new() -> Result<Self> {
         let enigo = Enigo::new(&Settings::default())
@@ -23,13 +29,19 @@ impl DesktopInjector {
         })
     }
 
-    fn map_button(button: MouseButton) -> Button {
+    /// Maps a protocol button to enigo's. Returns `None` for buttons the platform lacks
+    /// (enigo has no Back/Forward button on macOS).
+    fn map_button(button: MouseButton) -> Option<Button> {
         match button {
-            MouseButton::Left => Button::Left,
-            MouseButton::Right => Button::Right,
-            MouseButton::Middle => Button::Middle,
-            MouseButton::Back => Button::Back,
-            MouseButton::Forward => Button::Forward,
+            MouseButton::Left => Some(Button::Left),
+            MouseButton::Right => Some(Button::Right),
+            MouseButton::Middle => Some(Button::Middle),
+            #[cfg(not(target_os = "macos"))]
+            MouseButton::Back => Some(Button::Back),
+            #[cfg(not(target_os = "macos"))]
+            MouseButton::Forward => Some(Button::Forward),
+            #[cfg(target_os = "macos")]
+            MouseButton::Back | MouseButton::Forward => None,
         }
     }
 
@@ -41,6 +53,54 @@ impl DesktopInjector {
             0xE3 | 0xE7 => Some(Key::Meta),
             _ => None,
         }
+    }
+
+    /// Maps a USB HID usage code (the wire format for non-modifier keys) to an enigo key.
+    fn map_hid(code: u32) -> Option<Key> {
+        Some(match code {
+            0x04..=0x1D => Key::Unicode((b'a' + (code - 0x04) as u8) as char),
+            0x1E..=0x26 => Key::Unicode((b'1' + (code - 0x1E) as u8) as char),
+            0x27 => Key::Unicode('0'),
+            0x28 => Key::Return,
+            0x29 => Key::Escape,
+            0x2A => Key::Backspace,
+            0x2B => Key::Tab,
+            0x2C => Key::Space,
+            0x2D => Key::Unicode('-'),
+            0x2E => Key::Unicode('='),
+            0x2F => Key::Unicode('['),
+            0x30 => Key::Unicode(']'),
+            0x31 => Key::Unicode('\\'),
+            0x33 => Key::Unicode(';'),
+            0x34 => Key::Unicode('\''),
+            0x35 => Key::Unicode('`'),
+            0x36 => Key::Unicode(','),
+            0x37 => Key::Unicode('.'),
+            0x38 => Key::Unicode('/'),
+            0x39 => Key::CapsLock,
+            0x3A => Key::F1,
+            0x3B => Key::F2,
+            0x3C => Key::F3,
+            0x3D => Key::F4,
+            0x3E => Key::F5,
+            0x3F => Key::F6,
+            0x40 => Key::F7,
+            0x41 => Key::F8,
+            0x42 => Key::F9,
+            0x43 => Key::F10,
+            0x44 => Key::F11,
+            0x45 => Key::F12,
+            0x4A => Key::Home,
+            0x4B => Key::PageUp,
+            0x4C => Key::Delete,
+            0x4D => Key::End,
+            0x4E => Key::PageDown,
+            0x4F => Key::RightArrow,
+            0x50 => Key::LeftArrow,
+            0x51 => Key::DownArrow,
+            0x52 => Key::UpArrow,
+            _ => return None,
+        })
     }
 }
 
@@ -57,8 +117,11 @@ impl InputInjector for DesktopInjector {
         } else {
             Direction::Release
         };
+        let Some(button) = Self::map_button(button) else {
+            return Ok(());
+        };
         self.enigo
-            .button(Self::map_button(button), dir)
+            .button(button, dir)
             .map_err(|e| anyhow!("mouse button failed: {e}"))
     }
 
@@ -97,9 +160,9 @@ impl InputInjector for DesktopInjector {
                 .map_err(|e| anyhow!("modifier key event failed: {e}"));
         }
 
-        // Fallback raw keycode injection for platform-neutral keycodes.
+        let key = Self::map_hid(code).ok_or_else(|| anyhow!("unmapped key code {code:#x}"))?;
         self.enigo
-            .key(Key::Other(code), dir)
+            .key(key, dir)
             .map_err(|e| anyhow!("key event failed: {e}"))
     }
 
