@@ -13,6 +13,12 @@ pub struct DesktopInjector {
     held_modifiers: Vec<Key>,
 }
 
+// SAFETY: on macOS enigo holds a `CGEventSource`, which is a plain CoreFoundation handle
+// without thread affinity. The injector is only ever used behind a `Mutex`, so access is
+// serialized and it is never used from two threads at once.
+#[cfg(target_os = "macos")]
+unsafe impl Send for DesktopInjector {}
+
 impl DesktopInjector {
     pub fn new() -> Result<Self> {
         let enigo = Enigo::new(&Settings::default())
@@ -23,13 +29,19 @@ impl DesktopInjector {
         })
     }
 
-    fn map_button(button: MouseButton) -> Button {
+    /// Maps a protocol button to enigo's. Returns `None` for buttons the platform lacks
+    /// (enigo has no Back/Forward button on macOS).
+    fn map_button(button: MouseButton) -> Option<Button> {
         match button {
-            MouseButton::Left => Button::Left,
-            MouseButton::Right => Button::Right,
-            MouseButton::Middle => Button::Middle,
-            MouseButton::Back => Button::Back,
-            MouseButton::Forward => Button::Forward,
+            MouseButton::Left => Some(Button::Left),
+            MouseButton::Right => Some(Button::Right),
+            MouseButton::Middle => Some(Button::Middle),
+            #[cfg(not(target_os = "macos"))]
+            MouseButton::Back => Some(Button::Back),
+            #[cfg(not(target_os = "macos"))]
+            MouseButton::Forward => Some(Button::Forward),
+            #[cfg(target_os = "macos")]
+            MouseButton::Back | MouseButton::Forward => None,
         }
     }
 
@@ -105,8 +117,11 @@ impl InputInjector for DesktopInjector {
         } else {
             Direction::Release
         };
+        let Some(button) = Self::map_button(button) else {
+            return Ok(());
+        };
         self.enigo
-            .button(Self::map_button(button), dir)
+            .button(button, dir)
             .map_err(|e| anyhow!("mouse button failed: {e}"))
     }
 
