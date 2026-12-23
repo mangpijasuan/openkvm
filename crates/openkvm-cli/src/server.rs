@@ -71,16 +71,31 @@ async fn handle_client(
     })
     .await?;
 
-    // Task 1: Forward captured host input (mouse deltas over QUIC datagrams, keys/clicks over streams).
+    // Task 1a: Forward mouse deltas over QUIC datagrams on their own task, so a slow
+    // reliable send (flow control, retransmit) can never delay cursor movement.
+    let mut mouse_rx = input_rx.resubscribe();
+    let mouse_peer = peer.clone();
+    let fwd_mouse_task = tokio::spawn(async move {
+        loop {
+            match mouse_rx.recv().await {
+                Ok(msg @ Message::MouseDelta { .. }) => {
+                    if mouse_peer.send_datagram(&msg).is_err() {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    // Task 1b: Forward keys, clicks, wheel and edge events in order over the reliable stream.
     let fwd_peer = peer.clone();
     let fwd_task = tokio::spawn(async move {
         loop {
             match input_rx.recv().await {
-                Ok(msg @ Message::MouseDelta { .. }) => {
-                    if fwd_peer.send_datagram(&msg).is_err() {
-                        break;
-                    }
-                }
+                Ok(Message::MouseDelta { .. }) => {}
                 Ok(msg) => {
                     if fwd_peer.send_reliable(&msg).await.is_err() {
                         break;
@@ -141,6 +156,7 @@ async fn handle_client(
     });
 
     tokio::select! {
+        _ = fwd_mouse_task => {}
         _ = fwd_task => {}
         _ = dgram_task => {}
         _ = stream_task => {}
