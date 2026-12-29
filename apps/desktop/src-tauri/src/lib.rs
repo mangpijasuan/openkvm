@@ -1,7 +1,8 @@
+use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use openkvm_net::{generate_self_signed_identity, MdnsBrowser};
+use openkvm_net::{generate_self_signed_identity, normalize_fingerprint, MdnsBrowser};
 use serde::Serialize;
 use tauri::State;
 
@@ -27,6 +28,13 @@ struct AppState {
     status: Mutex<DaemonStatus>,
 }
 
+fn validate_edge(edge: &str) -> Result<String, String> {
+    match edge {
+        "left" | "right" | "top" | "bottom" => Ok(edge.to_owned()),
+        other => Err(format!("invalid screen edge: {other}")),
+    }
+}
+
 #[tauri::command]
 fn get_status(state: State<'_, AppState>) -> Result<DaemonStatus, String> {
     state
@@ -38,17 +46,30 @@ fn get_status(state: State<'_, AppState>) -> Result<DaemonStatus, String> {
 
 #[tauri::command]
 fn update_edge(state: State<'_, AppState>, edge: String) -> Result<DaemonStatus, String> {
+    let edge = validate_edge(&edge)?;
     let mut guard = state.status.lock().map_err(|e| e.to_string())?;
     guard.edge = edge;
     Ok(guard.clone())
 }
 
 #[tauri::command]
+fn set_clipboard_sync(state: State<'_, AppState>, enabled: bool) -> Result<DaemonStatus, String> {
+    let mut guard = state.status.lock().map_err(|e| e.to_string())?;
+    guard.clipboard_sync = enabled;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
 fn start_host(
     state: State<'_, AppState>,
-    _bind: String,
+    bind: String,
     edge: String,
 ) -> Result<DaemonStatus, String> {
+    let _bind_addr: SocketAddr = bind
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid bind address '{bind}': {e}"))?;
+    let edge = validate_edge(&edge)?;
     let mut guard = state.status.lock().map_err(|e| e.to_string())?;
     guard.mode = "host".into();
     guard.edge = edge;
@@ -59,9 +80,19 @@ fn start_host(
 #[tauri::command]
 fn start_client(
     state: State<'_, AppState>,
-    _connect: String,
-    _pin: Option<String>,
+    connect: String,
+    pin: Option<String>,
 ) -> Result<DaemonStatus, String> {
+    let _connect_addr: SocketAddr = connect
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid host address '{connect}': {e}"))?;
+    if let Some(ref raw_pin) = pin {
+        let trimmed = raw_pin.trim();
+        if !trimmed.is_empty() {
+            normalize_fingerprint(trimmed).map_err(|e| e.to_string())?;
+        }
+    }
     let mut guard = state.status.lock().map_err(|e| e.to_string())?;
     guard.mode = "client".into();
     guard.running = true;
@@ -72,6 +103,7 @@ fn start_client(
 fn stop_service(state: State<'_, AppState>) -> Result<DaemonStatus, String> {
     let mut guard = state.status.lock().map_err(|e| e.to_string())?;
     guard.running = false;
+    guard.connected_peers = 0;
     Ok(guard.clone())
 }
 
@@ -117,6 +149,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_status,
             update_edge,
+            set_clipboard_sync,
             start_host,
             start_client,
             stop_service,

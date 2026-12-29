@@ -1,6 +1,6 @@
 //! OS-native grab/trap hook boundaries.
 //!
-//! v0.1 uses `rdev::listen` (passive observation). To hide and lock the local cursor
+//! v0.2 uses `rdev::listen` (passive observation). To hide and lock the local cursor
 //! while controlling a remote machine, implement `NativeInputGrabber` per OS below.
 
 #[cfg(target_os = "linux")]

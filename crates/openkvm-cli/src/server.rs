@@ -1,13 +1,13 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use openkvm_input::{spawn_input_capture, ClipboardSync};
 use openkvm_net::{generate_self_signed_identity, MdnsAdvertiser, QuicPeer, QuicServer};
-use openkvm_proto::{Message, ScreenEdge, PROTOCOL_VERSION};
+use openkvm_proto::{Message, ScreenEdge, MAX_CLIPBOARD_BYTES, PROTOCOL_VERSION};
 use tokio::sync::broadcast;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 pub async fn run_server(
     bind: SocketAddr,
@@ -31,33 +31,62 @@ pub async fn run_server(
     let (input_tx, _) = broadcast::channel::<Message>(1024);
     let input_tx = Arc::new(input_tx);
 
-    if !bench_only {
+    let capture_task = if !bench_only {
         let mut rx = spawn_input_capture(edge);
         let fanout = Arc::clone(&input_tx);
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 let _ = fanout.send(msg);
             }
-        });
-    }
+        }))
+    } else {
+        None
+    };
 
     println!("OpenKVM Server listening on {local_addr}");
     println!("Transition edge : {edge:?}");
-    println!("Input capture   : {}", if bench_only { "disabled (--bench-only)" } else { "active" });
+    println!(
+        "Input capture   : {}",
+        if bench_only {
+            "disabled (--bench-only)"
+        } else {
+            "active"
+        }
+    );
     println!("SHA-256 Pin     : {fingerprint}");
     println!("Waiting for client connections...");
 
     loop {
-        let peer = server.accept().await?;
-        let host_name = name.clone();
-        let input_rx = input_tx.subscribe();
-        tokio::spawn(async move {
-            info!(remote = %peer.remote_address(), "client connected");
-            if let Err(e) = handle_client(peer, &host_name, input_rx).await {
-                warn!("client session ended: {e}");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("shutting down OpenKVM server");
+                server.close(b"server shutdown");
+                break;
             }
-        });
+            accepted = server.accept() => {
+                let peer = match accepted {
+                    Ok(peer) => peer,
+                    Err(e) => {
+                        warn!("failed to accept incoming client connection: {e}");
+                        continue;
+                    }
+                };
+                let host_name = name.clone();
+                let input_rx = input_tx.subscribe();
+                tokio::spawn(async move {
+                    info!(remote = %peer.remote_address(), "client connected");
+                    if let Err(e) = handle_client(peer, &host_name, input_rx).await {
+                        warn!("client session ended: {e}");
+                    }
+                });
+            }
+        }
     }
+
+    if let Some(task) = capture_task {
+        task.abort();
+    }
+    Ok(())
 }
 
 async fn handle_client(
@@ -71,6 +100,9 @@ async fn handle_client(
     })
     .await?;
 
+    // Share one ClipboardSync instance so updates received from the client do not echo back.
+    let clipboard = Arc::new(Mutex::new(ClipboardSync::new()));
+
     // Task 1a: Forward mouse deltas over QUIC datagrams on their own task, so a slow
     // reliable send (flow control, retransmit) can never delay cursor movement.
     let mut mouse_rx = input_rx.resubscribe();
@@ -79,7 +111,8 @@ async fn handle_client(
         loop {
             match mouse_rx.recv().await {
                 Ok(msg @ Message::MouseDelta { .. }) => {
-                    if mouse_peer.send_datagram(&msg).is_err() {
+                    if let Err(e) = mouse_peer.send_datagram(&msg) {
+                        debug!("mouse datagram send failed: {e}");
                         break;
                     }
                 }
@@ -97,7 +130,8 @@ async fn handle_client(
             match input_rx.recv().await {
                 Ok(Message::MouseDelta { .. }) => {}
                 Ok(msg) => {
-                    if fwd_peer.send_reliable(&msg).await.is_err() {
+                    if let Err(e) = fwd_peer.send_reliable(&msg).await {
+                        debug!("reliable input send failed: {e}");
                         break;
                     }
                 }
@@ -110,50 +144,84 @@ async fn handle_client(
     // Task 2: Echo datagram heartbeat pings immediately for `openkvm bench`.
     let dgram_peer = peer.clone();
     let dgram_task = tokio::spawn(async move {
-        while let Ok(msg) = dgram_peer.recv_datagram().await {
-            if let Message::HeartbeatPing { seq, sent_ns } = msg {
-                let _ = dgram_peer.send_datagram(&Message::HeartbeatPong { seq, sent_ns });
+        loop {
+            match dgram_peer.recv_datagram().await {
+                Ok(Message::HeartbeatPing { seq, sent_ns }) => {
+                    let _ = dgram_peer.send_datagram(&Message::HeartbeatPong { seq, sent_ns });
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    debug!("datagram receive loop ended: {e}");
+                    break;
+                }
             }
         }
     });
 
     // Task 3: Handle reliable stream messages (bench pings + client clipboard updates).
     let stream_peer = peer.clone();
+    let stream_cb = Arc::clone(&clipboard);
     let stream_task = tokio::spawn(async move {
-        let mut clipboard = ClipboardSync::new();
-        while let Ok(msg) = stream_peer.recv_reliable().await {
-            match msg {
-                Message::HeartbeatPing { seq, sent_ns } => {
-                    let _ = stream_peer
+        loop {
+            match stream_peer.recv_reliable().await {
+                Ok(Message::HeartbeatPing { seq, sent_ns }) => {
+                    if let Err(e) = stream_peer
                         .send_reliable(&Message::HeartbeatPong { seq, sent_ns })
-                        .await;
+                        .await
+                    {
+                        debug!("failed to send heartbeat pong: {e}");
+                        break;
+                    }
                 }
-                Message::ClipboardText { text } => {
-                    let _ = clipboard.set_text(&text);
+                Ok(Message::ClipboardText { text }) => {
+                    if let Ok(mut cb) = stream_cb.lock() {
+                        if let Err(e) = cb.set_text(&text) {
+                            warn!("failed to apply remote clipboard update: {e}");
+                        }
+                    }
                 }
-                _ => {}
+                Ok(_) => {}
+                Err(e) => {
+                    debug!("reliable receive loop ended: {e}");
+                    break;
+                }
             }
         }
     });
 
     // Task 4: Poll local clipboard and push changes to the connected client.
     let cb_peer = peer.clone();
+    let poll_cb = Arc::clone(&clipboard);
     let cb_task = tokio::spawn(async move {
-        let mut clipboard = ClipboardSync::new();
         let mut interval = tokio::time::interval(Duration::from_millis(400));
         loop {
             interval.tick().await;
-            if let Some(text) = clipboard.poll_change() {
-                if cb_peer
+            let update = poll_cb.lock().ok().and_then(|mut cb| cb.poll_change());
+            if let Some(text) = update {
+                if text.len() > MAX_CLIPBOARD_BYTES {
+                    warn!(
+                        size = text.len(),
+                        max = MAX_CLIPBOARD_BYTES,
+                        "skipping oversized clipboard update"
+                    );
+                    continue;
+                }
+                if let Err(e) = cb_peer
                     .send_reliable(&Message::ClipboardText { text })
                     .await
-                    .is_err()
                 {
+                    debug!("clipboard send failed: {e}");
                     break;
                 }
             }
         }
     });
+
+    let fwd_mouse_abort = fwd_mouse_task.abort_handle();
+    let fwd_abort = fwd_task.abort_handle();
+    let dgram_abort = dgram_task.abort_handle();
+    let stream_abort = stream_task.abort_handle();
+    let cb_abort = cb_task.abort_handle();
 
     tokio::select! {
         _ = fwd_mouse_task => {}
@@ -163,6 +231,16 @@ async fn handle_client(
         _ = cb_task => {}
     }
 
-    let _ = peer.send_reliable(&Message::ReleaseAllModifiers).await;
+    fwd_mouse_abort.abort();
+    fwd_abort.abort();
+    dgram_abort.abort();
+    stream_abort.abort();
+    cb_abort.abort();
+
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        peer.send_reliable(&Message::ReleaseAllModifiers),
+    )
+    .await;
     Ok(())
 }

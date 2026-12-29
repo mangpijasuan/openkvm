@@ -23,11 +23,12 @@ impl ClipboardSync {
         if self.last_text.as_deref() == Some(text) {
             return Ok(());
         }
-        self.last_text = Some(text.to_owned());
         #[cfg(feature = "desktop-hooks")]
         if let Some(cb) = &mut self.inner {
-            let _ = cb.set_text(text.to_owned());
+            cb.set_text(text.to_owned())
+                .map_err(|e| anyhow::anyhow!("failed to set clipboard text: {e}"))?;
         }
+        self.last_text = Some(text.to_owned());
         Ok(())
     }
 
@@ -49,5 +50,25 @@ impl ClipboardSync {
 impl Default for ClipboardSync {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_text_tracks_last_text_and_ignores_duplicates() {
+        let mut cb = ClipboardSync {
+            #[cfg(feature = "desktop-hooks")]
+            inner: None,
+            last_text: None,
+        };
+        cb.set_text("hello").unwrap();
+        assert_eq!(cb.last_text.as_deref(), Some("hello"));
+        cb.set_text("hello").unwrap();
+        assert_eq!(cb.last_text.as_deref(), Some("hello"));
+        cb.set_text("world").unwrap();
+        assert_eq!(cb.last_text.as_deref(), Some("world"));
     }
 }

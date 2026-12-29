@@ -1,10 +1,44 @@
 use openkvm_proto::{Message, ScreenEdge};
 use tokio::sync::mpsc;
 
+/// Converts absolute cursor coordinates into integer `i16` relative deltas without dropping
+/// slow sub-pixel motion or clamped overflow.
+#[cfg(any(feature = "desktop-hooks", test))]
+#[derive(Default)]
+struct MouseDeltaAccumulator {
+    last_pos: Option<(f64, f64)>,
+    seq: u32,
+}
+
+#[cfg(any(feature = "desktop-hooks", test))]
+impl MouseDeltaAccumulator {
+    fn push(&mut self, x: f64, y: f64) -> Option<Message> {
+        let Some((lx, ly)) = self.last_pos else {
+            self.last_pos = Some((x, y));
+            return None;
+        };
+        let dx = (x - lx).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+        let dy = (y - ly).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+        if dx == 0 && dy == 0 {
+            return None;
+        }
+        self.last_pos = Some((lx + f64::from(dx), ly + f64::from(dy)));
+        self.seq = self.seq.wrapping_add(1);
+        Some(Message::MouseDelta {
+            seq: self.seq,
+            dx,
+            dy,
+        })
+    }
+}
+
 /// Spawns a background OS input listener and returns a receiver of protocol [`Message`]s.
 ///
 /// When `desktop-hooks` is enabled, uses `rdev::listen` on a dedicated OS thread to stream
 /// relative mouse deltas, mouse clicks, wheel scrolls, and key events.
+///
+/// Note: `rdev::listen` is passive observation and cannot swallow local host input, so `_edge`
+/// is reserved for Milestone 2's OS-native grabbers in `platform::*`.
 pub fn spawn_input_capture(_edge: ScreenEdge) -> mpsc::Receiver<Message> {
     let (tx, rx) = mpsc::channel::<Message>(2048);
 
@@ -15,8 +49,7 @@ pub fn spawn_input_capture(_edge: ScreenEdge) -> mpsc::Receiver<Message> {
         use tracing::warn;
 
         std::thread::spawn(move || {
-            let mut last_pos: Option<(f64, f64)> = None;
-            let mut seq: u32 = 0;
+            let mut mouse_acc = MouseDeltaAccumulator::default();
 
             let map_btn = |b: Button| -> Option<MouseButton> {
                 match b {
@@ -125,23 +158,11 @@ pub fn spawn_input_capture(_edge: ScreenEdge) -> mpsc::Receiver<Message> {
             };
 
             let callback = move |event: Event| {
+                if tx.is_closed() {
+                    return;
+                }
                 let msg = match event.event_type {
-                    EventType::MouseMove { x, y } => {
-                        let delta = if let Some((lx, ly)) = last_pos {
-                            let dx = (x - lx).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
-                            let dy = (y - ly).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
-                            if dx == 0 && dy == 0 {
-                                None
-                            } else {
-                                seq = seq.wrapping_add(1);
-                                Some(Message::MouseDelta { seq, dx, dy })
-                            }
-                        } else {
-                            None
-                        };
-                        last_pos = Some((x, y));
-                        delta
-                    }
+                    EventType::MouseMove { x, y } => mouse_acc.push(x, y),
                     EventType::ButtonPress(b) => map_btn(b).map(|button| Message::MouseButton {
                         button,
                         pressed: true,
@@ -150,17 +171,28 @@ pub fn spawn_input_capture(_edge: ScreenEdge) -> mpsc::Receiver<Message> {
                         button,
                         pressed: false,
                     }),
-                    EventType::Wheel { delta_x, delta_y } => Some(Message::MouseWheel {
-                        dx: delta_x.clamp(i16::MIN as i64, i16::MAX as i64) as i16,
-                        dy: delta_y.clamp(i16::MIN as i64, i16::MAX as i64) as i16,
-                    }),
+                    EventType::Wheel { delta_x, delta_y } => {
+                        let dx = delta_x.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                        let dy = delta_y.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                        if dx == 0 && dy == 0 {
+                            None
+                        } else {
+                            Some(Message::MouseWheel { dx, dy })
+                        }
+                    }
                     EventType::KeyPress(k) => match map_key(k) {
                         0 => None,
-                        code => Some(Message::KeyEvent { code, pressed: true }),
+                        code => Some(Message::KeyEvent {
+                            code,
+                            pressed: true,
+                        }),
                     },
                     EventType::KeyRelease(k) => match map_key(k) {
                         0 => None,
-                        code => Some(Message::KeyEvent { code, pressed: false }),
+                        code => Some(Message::KeyEvent {
+                            code,
+                            pressed: false,
+                        }),
                     },
                 };
 
@@ -181,4 +213,48 @@ pub fn spawn_input_capture(_edge: ScreenEdge) -> mpsc::Receiver<Message> {
     }
 
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_delta_accumulator_preserves_subpixel_motion() {
+        let mut acc = MouseDeltaAccumulator::default();
+        assert_eq!(acc.push(100.0, 100.0), None);
+        assert_eq!(acc.push(100.4, 100.0), None);
+        assert_eq!(
+            acc.push(100.8, 100.0),
+            Some(Message::MouseDelta {
+                seq: 1,
+                dx: 1,
+                dy: 0,
+            })
+        );
+        // Residual -0.2 kept: moving +0.2 returns to 101.0 (0 delta).
+        assert_eq!(acc.push(101.0, 100.0), None);
+    }
+
+    #[test]
+    fn mouse_delta_accumulator_carries_clamped_overflow() {
+        let mut acc = MouseDeltaAccumulator::default();
+        assert_eq!(acc.push(0.0, 0.0), None);
+        assert_eq!(
+            acc.push(40_000.0, 0.0),
+            Some(Message::MouseDelta {
+                seq: 1,
+                dx: i16::MAX,
+                dy: 0,
+            })
+        );
+        assert_eq!(
+            acc.push(40_000.0, 0.0),
+            Some(Message::MouseDelta {
+                seq: 2,
+                dx: (40_000_i32 - i32::from(i16::MAX)) as i16,
+                dy: 0,
+            })
+        );
+    }
 }

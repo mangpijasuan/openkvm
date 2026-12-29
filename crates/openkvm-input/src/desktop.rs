@@ -1,8 +1,80 @@
 use anyhow::{anyhow, Result};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use openkvm_proto::{MouseButton, ScreenEdge};
+use tracing::warn;
 
 use crate::backend::InputInjector;
+
+/// Tracks held modifier HID codes so paired modifiers mapped to the same OS `Key`
+/// (e.g., `Alt` + `AltGr` -> `Key::Alt`) are only released once both sides are up.
+#[derive(Default)]
+struct ModifierTracker {
+    held_codes: Vec<u32>,
+}
+
+impl ModifierTracker {
+    /// Records a modifier press/release and returns `Some(key)` when an OS key transition should be emitted.
+    fn update(&mut self, code: u32, pressed: bool) -> Option<Key> {
+        let key = DesktopInjector::map_modifier(code)?;
+        if pressed {
+            let already_held = self
+                .held_codes
+                .iter()
+                .any(|&c| DesktopInjector::map_modifier(c) == Some(key));
+            if !self.held_codes.contains(&code) {
+                self.held_codes.push(code);
+            }
+            if already_held {
+                None
+            } else {
+                Some(key)
+            }
+        } else {
+            let was_present = self.held_codes.contains(&code);
+            self.held_codes.retain(|&c| c != code);
+            let still_held = self
+                .held_codes
+                .iter()
+                .any(|&c| DesktopInjector::map_modifier(c) == Some(key));
+            if was_present && !still_held {
+                Some(key)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Drains all held modifier keys, returning each distinct OS `Key` to release.
+    fn drain_keys(&mut self) -> Vec<Key> {
+        let mut keys = Vec::new();
+        for code in self.held_codes.drain(..) {
+            if let Some(key) = DesktopInjector::map_modifier(code) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys
+    }
+}
+
+fn compute_edge_warp(w: i32, h: i32, edge: ScreenEdge, pos_norm: u16) -> Result<(i32, i32)> {
+    if w <= 0 || h <= 0 {
+        return Err(anyhow!("invalid display geometry: {w}x{h}"));
+    }
+    let ratio = f64::from(pos_norm) / f64::from(u16::MAX);
+    let max_x = w.saturating_sub(1);
+    let max_y = h.saturating_sub(1);
+    let x_pos = (ratio * f64::from(max_x)).round() as i32;
+    let y_pos = (ratio * f64::from(max_y)).round() as i32;
+    let coords = match edge {
+        ScreenEdge::Left => (2.min(max_x), y_pos),
+        ScreenEdge::Right => (w.saturating_sub(2).max(0), y_pos),
+        ScreenEdge::Top => (x_pos, 2.min(max_y)),
+        ScreenEdge::Bottom => (x_pos, h.saturating_sub(2).max(0)),
+    };
+    Ok(coords)
+}
 
 /// Cross-platform desktop input injector backed by `enigo` (Windows, macOS, Linux X11).
 ///
@@ -10,7 +82,7 @@ use crate::backend::InputInjector;
 /// Ctrl/Alt/Shift/Meta keys when switching screens or on disconnect.
 pub struct DesktopInjector {
     enigo: Enigo,
-    held_modifiers: Vec<Key>,
+    modifiers: ModifierTracker,
 }
 
 // SAFETY: on macOS enigo holds a `CGEventSource`, which is a plain CoreFoundation handle
@@ -25,7 +97,7 @@ impl DesktopInjector {
             .map_err(|e| anyhow!("failed to initialize OS input injector: {e}"))?;
         Ok(Self {
             enigo,
-            held_modifiers: Vec::new(),
+            modifiers: ModifierTracker::default(),
         })
     }
 
@@ -47,8 +119,10 @@ impl DesktopInjector {
 
     fn map_modifier(code: u32) -> Option<Key> {
         match code {
-            0xE0 | 0xE4 => Some(Key::Control),
-            0xE1 | 0xE5 => Some(Key::Shift),
+            0xE0 => Some(Key::LControl),
+            0xE4 => Some(Key::RControl),
+            0xE1 => Some(Key::LShift),
+            0xE5 => Some(Key::RShift),
             0xE2 | 0xE6 => Some(Key::Alt),
             0xE3 | 0xE7 => Some(Key::Meta),
             _ => None,
@@ -146,18 +220,14 @@ impl InputInjector for DesktopInjector {
             Direction::Release
         };
 
-        if let Some(mod_key) = Self::map_modifier(code) {
-            if pressed {
-                if !self.held_modifiers.contains(&mod_key) {
-                    self.held_modifiers.push(mod_key);
-                }
-            } else {
-                self.held_modifiers.retain(|k| k != &mod_key);
+        if Self::map_modifier(code).is_some() {
+            if let Some(mod_key) = self.modifiers.update(code, pressed) {
+                return self
+                    .enigo
+                    .key(mod_key, dir)
+                    .map_err(|e| anyhow!("modifier key event failed: {e}"));
             }
-            return self
-                .enigo
-                .key(mod_key, dir)
-                .map_err(|e| anyhow!("modifier key event failed: {e}"));
+            return Ok(());
         }
 
         let key = Self::map_hid(code).ok_or_else(|| anyhow!("unmapped key code {code:#x}"))?;
@@ -171,22 +241,65 @@ impl InputInjector for DesktopInjector {
             .enigo
             .main_display()
             .map_err(|e| anyhow!("failed to query display geometry: {e}"))?;
-        let ratio = f64::from(pos_norm) / f64::from(u16::MAX);
-        let (x, y) = match edge {
-            ScreenEdge::Left => (2, (ratio * f64::from(h)) as i32),
-            ScreenEdge::Right => ((w - 2).max(0), (ratio * f64::from(h)) as i32),
-            ScreenEdge::Top => ((ratio * f64::from(w)) as i32, 2),
-            ScreenEdge::Bottom => ((ratio * f64::from(w)) as i32, (h - 2).max(0)),
-        };
+        let (x, y) = compute_edge_warp(w, h, edge, pos_norm)?;
         self.enigo
             .move_mouse(x, y, Coordinate::Abs)
             .map_err(|e| anyhow!("cursor edge warp failed: {e}"))
     }
 
     fn release_all_modifiers(&mut self) -> Result<()> {
-        for key in self.held_modifiers.drain(..) {
-            let _ = self.enigo.key(key, Direction::Release);
+        for key in self.modifiers.drain_keys() {
+            if let Err(e) = self.enigo.key(key, Direction::Release) {
+                warn!(?key, error = %e, "failed to release modifier key");
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_tracker_handles_shared_and_distinct_modifiers() {
+        let mut tracker = ModifierTracker::default();
+        assert_eq!(tracker.update(0xE2, true), Some(Key::Alt));
+        // Second Alt (AltGr) sharing Key::Alt should not emit duplicate press.
+        assert_eq!(tracker.update(0xE6, true), None);
+        // Releasing first Alt while AltGr is still held must not release Key::Alt.
+        assert_eq!(tracker.update(0xE2, false), None);
+        assert_eq!(tracker.update(0xE6, false), Some(Key::Alt));
+
+        // Left/Right Control are distinct keys.
+        assert_eq!(tracker.update(0xE0, true), Some(Key::LControl));
+        assert_eq!(tracker.update(0xE4, true), Some(Key::RControl));
+        assert_eq!(tracker.drain_keys(), vec![Key::LControl, Key::RControl]);
+        assert!(tracker.drain_keys().is_empty());
+    }
+
+    #[test]
+    fn compute_edge_warp_stays_in_bounds() {
+        assert_eq!(
+            compute_edge_warp(1920, 1080, ScreenEdge::Left, 0).unwrap(),
+            (2, 0)
+        );
+        assert_eq!(
+            compute_edge_warp(1920, 1080, ScreenEdge::Left, u16::MAX).unwrap(),
+            (2, 1079)
+        );
+        assert_eq!(
+            compute_edge_warp(1920, 1080, ScreenEdge::Right, u16::MAX).unwrap(),
+            (1918, 1079)
+        );
+        assert_eq!(
+            compute_edge_warp(1920, 1080, ScreenEdge::Top, u16::MAX).unwrap(),
+            (1919, 2)
+        );
+        assert_eq!(
+            compute_edge_warp(1920, 1080, ScreenEdge::Bottom, 0).unwrap(),
+            (0, 1078)
+        );
+        assert!(compute_edge_warp(0, 1080, ScreenEdge::Left, 0).is_err());
     }
 }

@@ -3,7 +3,8 @@ name = "openkvm-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "OpenKVM v0.1.0 daemon and latency benchmarker"
+repository.workspace = true
+description = "OpenKVM daemon, client, mDNS discovery, and latency benchmarker"
 
 [[bin]]
 name = "openkvm"

@@ -4,8 +4,8 @@
 //! while `grabbed == true` and hide/pin the cursor using CoreGraphics. Requires Accessibility
 //! and Input Monitoring permissions.
 
-use anyhow::Result;
 use super::NativeInputGrabber;
+use anyhow::Result;
 
 #[derive(Default)]
 pub struct MacOsGrabber {

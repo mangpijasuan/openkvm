@@ -12,9 +12,7 @@ members = [
 version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-authors = ["OpenKVM Contributors"]
-description = "Clean-room, low-latency cross-platform software KVM built in Rust over QUIC"
-repository = "https://github.com/openkvm/openkvm"
+repository = "https://github.com/mangpijasuan/openkvm"
 
 [workspace.dependencies]
 anyhow = "1.0"

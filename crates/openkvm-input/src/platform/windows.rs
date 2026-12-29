@@ -4,8 +4,8 @@
 //! `1` (swallowed) while `grabbed == true`, and run an optional Windows Service for
 //! UAC / Secure Desktop support.
 
-use anyhow::Result;
 use super::NativeInputGrabber;
+use anyhow::Result;
 
 #[derive(Default)]
 pub struct WindowsGrabber {
