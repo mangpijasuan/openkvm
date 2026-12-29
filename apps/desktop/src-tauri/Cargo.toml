@@ -3,6 +3,7 @@ name = "openkvm-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "OpenKVM Tauri v2 desktop application"
 
 [build-dependencies]

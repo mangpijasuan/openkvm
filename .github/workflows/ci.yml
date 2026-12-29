@@ -17,8 +17,13 @@ jobs:
       - name: Install Linux X11 dev libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxdo-dev libxtst-dev libxi-dev
-      - name: Run unit tests (core crates)
-        run: cargo test -p openkvm-proto -p openkvm-net -p openkvm-input --no-default-features
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - name: Run unit tests (core crates, no default features)
+        run: cargo test -p openkvm-proto -p openkvm-net -p openkvm-input -p openkvm-cli --no-default-features
+      - name: Run unit tests (openkvm-input with desktop hooks)
+        run: cargo test -p openkvm-input
       - name: Build CLI release binary
         run: cargo build --release -p openkvm-cli
 

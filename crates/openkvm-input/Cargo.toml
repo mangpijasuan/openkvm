@@ -3,6 +3,7 @@ name = "openkvm-input"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Cross-platform OS input capture, edge state machine, injection, and clipboard sync"
 
 [features]

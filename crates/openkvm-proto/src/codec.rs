@@ -1,7 +1,7 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
-use crate::{Message, MouseButton, ScreenEdge, MAX_CLIPBOARD_BYTES};
+use crate::{Message, MouseButton, ScreenEdge, MAX_CLIPBOARD_BYTES, MAX_NAME_BYTES};
 
 const TAG_HELLO: u8 = 0x01;
 const TAG_MOUSE_DELTA: u8 = 0x02;
@@ -18,6 +18,8 @@ const TAG_HEARTBEAT_PONG: u8 = 0x0A;
 pub enum ProtoError {
     #[error("packet truncated: expected at least {expected} bytes, got {actual}")]
     Truncated { expected: usize, actual: usize },
+    #[error("packet has {remaining} unexpected trailing bytes")]
+    TrailingBytes { remaining: usize },
     #[error("unknown message tag: 0x{0:02x}")]
     UnknownTag(u8),
     #[error("invalid enum value for {0}: {1}")]
@@ -38,16 +40,33 @@ fn ensure_remaining(buf: &[u8], expected: usize) -> Result<(), ProtoError> {
     Ok(())
 }
 
+fn ensure_consumed(buf: &[u8]) -> Result<(), ProtoError> {
+    if !buf.is_empty() {
+        return Err(ProtoError::TrailingBytes {
+            remaining: buf.len(),
+        });
+    }
+    Ok(())
+}
+
+fn decode_bool(v: u8) -> Result<bool, ProtoError> {
+    match v {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(ProtoError::InvalidEnumValue("bool", other)),
+    }
+}
+
 /// Encodes a [`Message`] into a compact little-endian byte buffer.
 pub fn encode_message(msg: &Message) -> Result<Bytes, ProtoError> {
     let mut buf = BytesMut::with_capacity(32);
     match msg {
         Message::Hello { version, name } => {
             let name_bytes = name.as_bytes();
-            if name_bytes.len() > 255 {
+            if name_bytes.len() > MAX_NAME_BYTES {
                 return Err(ProtoError::PayloadTooLarge {
                     size: name_bytes.len(),
-                    max: 255,
+                    max: MAX_NAME_BYTES,
                 });
             }
             buf.put_u8(TAG_HELLO);
@@ -115,11 +134,11 @@ pub fn encode_message(msg: &Message) -> Result<Bytes, ProtoError> {
     Ok(buf.freeze())
 }
 
-/// Decodes a [`Message`] from a byte slice.
+/// Decodes a [`Message`] from a byte slice, requiring the entire slice to be consumed.
 pub fn decode_message(mut src: &[u8]) -> Result<Message, ProtoError> {
     ensure_remaining(src, 1)?;
     let tag = src.get_u8();
-    match tag {
+    let msg = match tag {
         TAG_HELLO => {
             ensure_remaining(src, 3)?;
             let version = src.get_u16_le();
@@ -127,48 +146,49 @@ pub fn decode_message(mut src: &[u8]) -> Result<Message, ProtoError> {
             ensure_remaining(src, name_len)?;
             let name =
                 std::str::from_utf8(&src[..name_len]).map_err(|_| ProtoError::InvalidUtf8)?;
-            Ok(Message::Hello {
+            src.advance(name_len);
+            Message::Hello {
                 version,
                 name: name.to_owned(),
-            })
+            }
         }
         TAG_MOUSE_DELTA => {
             ensure_remaining(src, 8)?;
             let seq = src.get_u32_le();
             let dx = src.get_i16_le();
             let dy = src.get_i16_le();
-            Ok(Message::MouseDelta { seq, dx, dy })
+            Message::MouseDelta { seq, dx, dy }
         }
         TAG_MOUSE_BUTTON => {
             ensure_remaining(src, 2)?;
             let button = MouseButton::from_u8(src.get_u8())?;
-            let pressed = src.get_u8() != 0;
-            Ok(Message::MouseButton { button, pressed })
+            let pressed = decode_bool(src.get_u8())?;
+            Message::MouseButton { button, pressed }
         }
         TAG_MOUSE_WHEEL => {
             ensure_remaining(src, 4)?;
             let dx = src.get_i16_le();
             let dy = src.get_i16_le();
-            Ok(Message::MouseWheel { dx, dy })
+            Message::MouseWheel { dx, dy }
         }
         TAG_KEY_EVENT => {
             ensure_remaining(src, 5)?;
             let code = src.get_u32_le();
-            let pressed = src.get_u8() != 0;
-            Ok(Message::KeyEvent { code, pressed })
+            let pressed = decode_bool(src.get_u8())?;
+            Message::KeyEvent { code, pressed }
         }
         TAG_EDGE_SWITCH => {
             ensure_remaining(src, 4)?;
-            let enter = src.get_u8() != 0;
+            let enter = decode_bool(src.get_u8())?;
             let edge = ScreenEdge::from_u8(src.get_u8())?;
             let pos_norm = src.get_u16_le();
-            Ok(Message::EdgeSwitch {
+            Message::EdgeSwitch {
                 enter,
                 edge,
                 pos_norm,
-            })
+            }
         }
-        TAG_RELEASE_MODIFIERS => Ok(Message::ReleaseAllModifiers),
+        TAG_RELEASE_MODIFIERS => Message::ReleaseAllModifiers,
         TAG_CLIPBOARD_TEXT => {
             ensure_remaining(src, 4)?;
             let len = src.get_u32_le() as usize;
@@ -180,24 +200,27 @@ pub fn decode_message(mut src: &[u8]) -> Result<Message, ProtoError> {
             }
             ensure_remaining(src, len)?;
             let text = std::str::from_utf8(&src[..len]).map_err(|_| ProtoError::InvalidUtf8)?;
-            Ok(Message::ClipboardText {
+            src.advance(len);
+            Message::ClipboardText {
                 text: text.to_owned(),
-            })
+            }
         }
         TAG_HEARTBEAT_PING => {
             ensure_remaining(src, 12)?;
             let seq = src.get_u32_le();
             let sent_ns = src.get_u64_le();
-            Ok(Message::HeartbeatPing { seq, sent_ns })
+            Message::HeartbeatPing { seq, sent_ns }
         }
         TAG_HEARTBEAT_PONG => {
             ensure_remaining(src, 12)?;
             let seq = src.get_u32_le();
             let sent_ns = src.get_u64_le();
-            Ok(Message::HeartbeatPong { seq, sent_ns })
+            Message::HeartbeatPong { seq, sent_ns }
         }
-        other => Err(ProtoError::UnknownTag(other)),
-    }
+        other => return Err(ProtoError::UnknownTag(other)),
+    };
+    ensure_consumed(src)?;
+    Ok(msg)
 }
 
 #[cfg(test)]
@@ -211,6 +234,10 @@ mod tests {
                 version: 1,
                 name: "desktop-main".into(),
             },
+            Message::Hello {
+                version: 1,
+                name: String::new(),
+            },
             Message::MouseDelta {
                 seq: 42,
                 dx: -12,
@@ -219,6 +246,10 @@ mod tests {
             Message::MouseButton {
                 button: MouseButton::Left,
                 pressed: true,
+            },
+            Message::MouseButton {
+                button: MouseButton::Forward,
+                pressed: false,
             },
             Message::MouseWheel { dx: 0, dy: -120 },
             Message::KeyEvent {
@@ -232,7 +263,10 @@ mod tests {
             },
             Message::ReleaseAllModifiers,
             Message::ClipboardText {
-                text: "Hello from OpenKVM!".into(),
+                text: "Hello from OpenKVM! 🚀".into(),
+            },
+            Message::ClipboardText {
+                text: String::new(),
             },
             Message::HeartbeatPing {
                 seq: 9,
@@ -251,6 +285,142 @@ mod tests {
             }
             let decoded = decode_message(&encoded).expect("decode should succeed");
             assert_eq!(msg, decoded);
+        }
+    }
+
+    #[test]
+    fn rejects_empty_and_unknown_tag() {
+        assert_eq!(
+            decode_message(&[]),
+            Err(ProtoError::Truncated {
+                expected: 1,
+                actual: 0
+            })
+        );
+        assert_eq!(decode_message(&[0xFF]), Err(ProtoError::UnknownTag(0xFF)));
+    }
+
+    #[test]
+    fn rejects_trailing_bytes() {
+        assert_eq!(
+            decode_message(&[TAG_RELEASE_MODIFIERS, 0x00]),
+            Err(ProtoError::TrailingBytes { remaining: 1 })
+        );
+        let mut buf = encode_message(&Message::Hello {
+            version: 1,
+            name: "ok".into(),
+        })
+        .unwrap()
+        .to_vec();
+        buf.push(0xAA);
+        assert_eq!(
+            decode_message(&buf),
+            Err(ProtoError::TrailingBytes { remaining: 1 })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_bool_and_enums() {
+        assert_eq!(
+            decode_message(&[TAG_KEY_EVENT, 4, 0, 0, 0, 2]),
+            Err(ProtoError::InvalidEnumValue("bool", 2))
+        );
+        assert_eq!(
+            decode_message(&[TAG_MOUSE_BUTTON, 99, 1]),
+            Err(ProtoError::InvalidEnumValue("MouseButton", 99))
+        );
+        assert_eq!(
+            decode_message(&[TAG_MOUSE_BUTTON, 0, 5]),
+            Err(ProtoError::InvalidEnumValue("bool", 5))
+        );
+        assert_eq!(
+            decode_message(&[TAG_EDGE_SWITCH, 1, 7, 0, 0]),
+            Err(ProtoError::InvalidEnumValue("ScreenEdge", 7))
+        );
+        assert_eq!(
+            decode_message(&[TAG_EDGE_SWITCH, 3, 0, 0, 0]),
+            Err(ProtoError::InvalidEnumValue("bool", 3))
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_payloads_for_all_tags() {
+        let cases: &[(&[u8], usize, usize)] = &[
+            (&[TAG_HELLO, 1, 0], 3, 2),
+            (&[TAG_HELLO, 1, 0, 4, b'a', b'b'], 4, 2),
+            (&[TAG_MOUSE_DELTA, 0, 0, 0, 0], 8, 4),
+            (&[TAG_MOUSE_BUTTON, 0], 2, 1),
+            (&[TAG_MOUSE_WHEEL, 0, 0], 4, 2),
+            (&[TAG_KEY_EVENT, 0, 0, 0, 0], 5, 4),
+            (&[TAG_EDGE_SWITCH, 1, 0, 0], 4, 3),
+            (&[TAG_CLIPBOARD_TEXT, 1, 0, 0], 4, 3),
+            (&[TAG_CLIPBOARD_TEXT, 5, 0, 0, 0, b'a'], 5, 1),
+            (&[TAG_HEARTBEAT_PING, 0, 0, 0, 0], 12, 4),
+            (&[TAG_HEARTBEAT_PONG, 0, 0, 0, 0], 12, 4),
+        ];
+        for (input, expected, actual) in cases {
+            assert_eq!(
+                decode_message(input),
+                Err(ProtoError::Truncated {
+                    expected: *expected,
+                    actual: *actual
+                }),
+                "unexpected result for tag 0x{:02x}",
+                input[0]
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_and_oversized_payloads() {
+        assert_eq!(
+            decode_message(&[TAG_HELLO, 1, 0, 2, 0xFF, 0xFE]),
+            Err(ProtoError::InvalidUtf8)
+        );
+        assert_eq!(
+            decode_message(&[TAG_CLIPBOARD_TEXT, 2, 0, 0, 0, 0xC3, 0x28]),
+            Err(ProtoError::InvalidUtf8)
+        );
+        assert_eq!(
+            encode_message(&Message::Hello {
+                version: 1,
+                name: "x".repeat(MAX_NAME_BYTES + 1),
+            }),
+            Err(ProtoError::PayloadTooLarge {
+                size: MAX_NAME_BYTES + 1,
+                max: MAX_NAME_BYTES,
+            })
+        );
+        assert_eq!(
+            encode_message(&Message::ClipboardText {
+                text: "a".repeat(MAX_CLIPBOARD_BYTES + 1),
+            }),
+            Err(ProtoError::PayloadTooLarge {
+                size: MAX_CLIPBOARD_BYTES + 1,
+                max: MAX_CLIPBOARD_BYTES,
+            })
+        );
+        let too_big = (MAX_CLIPBOARD_BYTES as u32 + 1).to_le_bytes();
+        let mut raw = vec![TAG_CLIPBOARD_TEXT];
+        raw.extend_from_slice(&too_big);
+        assert_eq!(
+            decode_message(&raw),
+            Err(ProtoError::PayloadTooLarge {
+                size: MAX_CLIPBOARD_BYTES + 1,
+                max: MAX_CLIPBOARD_BYTES,
+            })
+        );
+    }
+
+    #[test]
+    fn screen_edge_opposite_is_involutive() {
+        for edge in [
+            ScreenEdge::Left,
+            ScreenEdge::Right,
+            ScreenEdge::Top,
+            ScreenEdge::Bottom,
+        ] {
+            assert_eq!(edge.opposite().opposite(), edge);
         }
     }
 }

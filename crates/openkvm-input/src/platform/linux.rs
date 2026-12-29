@@ -1,7 +1,7 @@
 //! Linux native hook integration point (X11 `XGrabPointer`/`XGrabKeyboard` and Wayland `libei` / XDG InputCapture portal).
 
-use anyhow::Result;
 use super::NativeInputGrabber;
+use anyhow::Result;
 
 #[derive(Default)]
 pub struct LinuxGrabber {

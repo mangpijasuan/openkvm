@@ -15,6 +15,9 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// Maximum allowed clipboard text payload (4 MiB).
 pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum allowed UTF-8 byte length for a `Hello` display name.
+pub const MAX_NAME_BYTES: usize = 255;
+
 /// Screen edge where the cursor crosses between machines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -74,32 +77,16 @@ impl MouseButton {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     /// Initial handshake exchanging protocol version and host display name.
-    Hello {
-        version: u16,
-        name: String,
-    },
+    Hello { version: u16, name: String },
     /// High-frequency relative mouse motion (sent over unreliable QUIC datagrams).
     /// Monotonic `seq` lets the receiver drop stale out-of-order datagrams.
-    MouseDelta {
-        seq: u32,
-        dx: i16,
-        dy: i16,
-    },
+    MouseDelta { seq: u32, dx: i16, dy: i16 },
     /// Mouse button press or release (sent over reliable stream).
-    MouseButton {
-        button: MouseButton,
-        pressed: bool,
-    },
+    MouseButton { button: MouseButton, pressed: bool },
     /// Mouse scroll wheel delta (sent over reliable stream).
-    MouseWheel {
-        dx: i16,
-        dy: i16,
-    },
+    MouseWheel { dx: i16, dy: i16 },
     /// Keyboard event using platform-neutral keycode/scancode (sent over reliable stream).
-    KeyEvent {
-        code: u32,
-        pressed: bool,
-    },
+    KeyEvent { code: u32, pressed: bool },
     /// Cursor entered or left the client screen along `edge` at normalized position `pos_norm` (0..=65535).
     EdgeSwitch {
         enter: bool,
@@ -109,17 +96,9 @@ pub enum Message {
     /// Releases all held modifier keys on the receiver (prevents stuck Ctrl/Alt/Shift/Meta).
     ReleaseAllModifiers,
     /// UTF-8 clipboard synchronization payload.
-    ClipboardText {
-        text: String,
-    },
+    ClipboardText { text: String },
     /// Latency measurement ping carrying sender monotonic timestamp (nanoseconds).
-    HeartbeatPing {
-        seq: u32,
-        sent_ns: u64,
-    },
+    HeartbeatPing { seq: u32, sent_ns: u64 },
     /// Latency measurement echo response.
-    HeartbeatPong {
-        seq: u32,
-        sent_ns: u64,
-    },
+    HeartbeatPong { seq: u32, sent_ns: u64 },
 }
